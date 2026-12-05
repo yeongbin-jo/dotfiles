@@ -241,6 +241,40 @@ class StatuslineTests(unittest.TestCase):
         for scope in [self.g, self.a]:
             self.assertEqual(scope['countdown_text'](3601), scope['countdown_text'](3605))
 
+    def test_agy_untouched_full_weekly_bucket_and_stale_render(self):
+        # Untouched 100% buckets report epoch 0 (1970-01-01T00:00:00Z) as reset_time.
+        extracted = self.a['extract_state']({'command': {'data': {'groups': [
+            {'name': 'Gemini Models', 'buckets': [
+                {'window': 'weekly', 'remaining_fraction': 1, 'reset_time': '1970-01-01T00:00:00Z'}]},
+        ]}}})
+        self.assertEqual(extracted['remaining_percent'], 100)
+        self.assertEqual(extracted['resets_at'], 0)
+        rendered = self.a['render'](None, extracted, 140, '')
+        self.assertIn('100%', rendered)
+        self.assertNotIn('unavailable', rendered)
+
+        # Stale cache without an error shows the stale notice rather than red unavailable.
+        stale = dict(remaining_percent=88, resets_at=self.now + 3600, fetched_at=self.now - 10000, error=None)
+        stale_text = self.a['render'](None, stale, 140, '')
+        self.assertIn('관측 오래됨', stale_text)
+        self.assertNotIn('unavailable', stale_text)
+
+        errored = dict(fetched_at=self.now - 10000, error='agy /usage exited 1')
+        self.assertIn('unavailable', self.a['render'](None, errored, 140, ''))
+
+    def test_agy_conversation_prefers_conversations_db_over_brain_dir(self):
+        old_id = '63f2ae49-1bff-4b46-b54e-86bb607feb67'
+        cur_id = '2ad8d070-b4a5-4f5c-87bd-62fe37612443'
+        lsof_out = (
+            f'p29212\n'
+            f'f10\nn/Users/yb/.gemini/antigravity-cli/brain/{old_id}\n'
+            f'f12\nn/Users/yb/.gemini/antigravity-cli/conversations/{cur_id}.db\n'
+        )
+        completed = subprocess.CompletedProcess([], 0, lsof_out)
+        with patch.dict(os.environ, STATUSLINE_AGENT_STARTED='birth'), \
+             patch.object(subprocess, 'run', return_value=completed):
+            self.assertEqual(self.a['conversation_for_pid'](29212), cur_id)
+
 
 if __name__ == '__main__':
     unittest.main()

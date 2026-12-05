@@ -295,15 +295,21 @@ def conversation_for_pid(agy_pid: int | None) -> str | None:
     except Exception:
         return None
     conversation = None
+    brain_fallback = None
     for line in listing.splitlines():
         if not line.startswith("n"):
             continue
         name = line[1:]
-        if "/conversations/" in name or "/brain/" in name:
+        if "/conversations/" in name:
             match = UUID_RE.search(name)
             if match:
                 conversation = match.group(0)
                 break
+        elif brain_fallback is None and "/brain/" in name:
+            match = UUID_RE.search(name)
+            if match:
+                brain_fallback = match.group(0)
+    conversation = conversation or brain_fallback
     write_json(cache, {"started": started, "checked_at": time.time(), "conversation": conversation})
     return conversation
 
@@ -463,19 +469,31 @@ def render(context_used: int | None, state: dict, columns: int, account: str) ->
            else tmux_style("fg=#727169", "—"))
         + (tmux_style("fg=#7aa89f", f" {account}") if account else "")
     )
-    if ("remaining_percent" in state and state.get("resets_at", 0) > time.time()
-            and time.time() - state.get("fetched_at", 0) <= CACHE_TTL_SECONDS * 10):
-        remaining = int(state["remaining_percent"])
+    now = time.time()
+    fresh = (
+        "remaining_percent" in state
+        and now - state.get("fetched_at", 0) <= CACHE_TTL_SECONDS * 10
+    )
+    resets_at = int(state.get("resets_at") or 0)
+    remaining = int(state["remaining_percent"]) if "remaining_percent" in state else None
+    if fresh and remaining is not None and (resets_at > now or (resets_at == 0 and remaining == 100)):
         stale = tmux_style("fg=#e6c384", " 갱신 실패") if state.get("error") else ""
+        reset_label = (
+            tmux_style("fg=#c8c093", "🗓️ " + countdown_text(resets_at - int(now)))
+            if resets_at > now
+            else tmux_style("fg=#727169", "—")
+        )
         right = (
             tmux_style("fg=#dcd7ba", "WEEKLY RESET ")
-            + tmux_style("fg=#c8c093", "🗓️ " + countdown_text(int(state["resets_at"]) - int(time.time())))
+            + reset_label
             + " "
             + percent_bar(remaining, weekly_bar_color(remaining))
             + stale
         )
-    elif state.get("error") or state.get("fetched_at"):
+    elif state.get("error"):
         right = tmux_style("fg=#ff5d62", "AGY weekly unavailable ")
+    elif state.get("fetched_at"):
+        right = tmux_style("fg=#e6c384", "WEEKLY — 관측 오래됨")
     else:
         right = tmux_style("fg=#727169", "AGY weekly loading... ")
     pad = columns - visible_width(left) - visible_width(right) - 2 if columns else 0
