@@ -1,0 +1,22 @@
+#!/bin/sh
+# cinetic — cinetic-studio 스킬의 Python 도구를 전용 venv 로 돌린다(영상 프로젝트 · 시스템 파이썬을 건드리지 않게).
+#   cinetic review out.mp4 --fps 60 --out proof     스킬 scripts/review.py
+#   cinetic python my_scene.py                      스킬 모듈(stage · fx · lettering …)을 import 할 수 있는 파이썬
+#   cinetic                                         도구 목록
+# venv 는 chezmoi run_onchange_after_install-cinetic-tools 가, 스킬은 agent-skills-update 가 만든다.
+set -eu
+PY="$HOME/.local/share/cinetic/venv/bin/python"
+S="$HOME/.agents/skills/cinetic-studio/scripts"
+[ -x "$PY" ] || { echo "cinetic: venv 없음($PY) — dotfiles-sync 를 돌린다" >&2; exit 1; }
+[ -d "$S" ] || { echo "cinetic: 스킬 없음($S) — agent-skills-update 를 돌린다" >&2; exit 1; }
+if [ $# -eq 0 ]; then
+  for f in "$S"/*.py; do basename "$f" .py; done
+  exit 0
+fi
+cmd="$1"; shift
+if [ "$cmd" = python ]; then
+  PYTHONPATH="$S${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" "$@"
+fi
+cmd="${cmd%.py}"
+[ -f "$S/$cmd.py" ] || { echo "cinetic: 그런 도구 없음: $cmd" >&2; exit 2; }
+exec "$PY" "$S/$cmd.py" "$@"

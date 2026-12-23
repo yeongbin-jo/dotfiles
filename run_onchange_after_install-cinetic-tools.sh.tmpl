@@ -1,0 +1,19 @@
+#!/bin/sh
+# cinetic-studio(영상 연출 · 검수 스킬)의 Python 도구 venv — 영상을 만드는 머신에만. 실행은 ~/.local/bin/cinetic.
+# 판을 올리려면 아래 PKGS 를 고친다(내용이 바뀌면 chezmoi 가 다시 돌린다).
+set -eu
+{{- if has .machine (list "m4-air" "m5-pro") }}
+PKGS="numpy==2.5.5 scipy==1.18.1 skia-python==144.1 uharfbuzz==0.57.0 opencv-python-headless==5.1.0.*"
+VENV="$HOME/.local/share/cinetic/venv"
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v uv >/dev/null || { echo "[cinetic] uv 가 없다 — brew install uv 뒤 dotfiles-sync" >&2; exit 1; }
+[ -x "$VENV/bin/python" ] || uv venv -q --python 3.13 "$VENV"
+set -f  # 판 번호의 * 를 파일 이름으로 풀지 않게
+# shellcheck disable=SC2086
+uv pip install -q --python "$VENV/bin/python" $PKGS
+"$VENV/bin/python" -c 'import numpy, scipy, skia, uharfbuzz, cv2'
+command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || echo "[cinetic] ffmpeg 이 없다 — brew install ffmpeg" >&2
+echo "[cinetic] tools ready: $VENV"
+{{- else }}
+echo "[cinetic] skipped ({{ .machine }})"
+{{- end }}

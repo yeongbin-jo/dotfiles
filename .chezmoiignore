@@ -33,3 +33,8 @@ tests/**
 {{- if and (hasKey . "keepawake") (not .keepawake) }}
 Library/LaunchAgents/com.yb.keepawake.plist
 {{- end }}
+
+# cinetic-studio 도구 실행기 — 영상을 만드는 머신에만(스킬 · venv 조건과 같은 목록)
+{{- if not (and (hasKey . "machine") (has .machine (list "m4-air" "m5-pro"))) }}
+.local/bin/cinetic
+{{- end }}
