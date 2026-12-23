@@ -275,6 +275,100 @@ class StatuslineTests(unittest.TestCase):
              patch.object(subprocess, 'run', return_value=completed):
             self.assertEqual(self.a['conversation_for_pid'](29212), cur_id)
 
+    def test_agy_conversation_picks_newest_brain_dir_when_db_closed(self):
+        old_id = '63f2ae49-1bff-4b46-b54e-86bb607feb67'
+        cur_id = '2ad8d070-b4a5-4f5c-87bd-62fe37612443'
+        agy_home = Path(self.tmp.name) / 'agy-home'
+        brain_dir = agy_home / 'brain'
+        old_t = brain_dir / old_id / '.system_generated' / 'logs' / 'transcript.jsonl'
+        cur_t = brain_dir / cur_id / '.system_generated' / 'logs' / 'transcript.jsonl'
+        old_t.parent.mkdir(parents=True)
+        cur_t.parent.mkdir(parents=True)
+        old_t.write_text('{}\n')
+        cur_t.write_text('{}\n')
+        os.utime(old_t, (1_700_000_100, 1_700_000_100))
+        os.utime(cur_t, (1_700_000_900, 1_700_000_900))
+        lsof_out = (
+            f'p29212\n'
+            f'f10\nn{brain_dir}/{old_id}\n'
+            f'f11\nn{brain_dir}/{cur_id}\n'
+        )
+        completed = subprocess.CompletedProcess([], 0, lsof_out)
+        with patch.dict(os.environ, STATUSLINE_AGENT_STARTED='birth'), \
+             patch.dict(self.a, AGY_HOME=agy_home, BRAIN_DIR=brain_dir), \
+             patch.object(subprocess, 'run', return_value=completed), \
+             patch.object(time, 'time', return_value=1_700_001_000.0):
+            self.assertEqual(self.a['conversation_for_pid'](29212), cur_id)
+
+    def test_agy_account_survives_failed_log_flood_and_falls_back_to_cache(self):
+        log_dir = Path(self.tmp.name) / 'agy-logs'
+        log_dir.mkdir()
+        auth_log = log_dir / 'cli-000.log'
+        auth_log.write_text('OAuth: authenticated successfully as alice@example.com\n')
+        os.utime(auth_log, (1_700_000_000, 1_700_000_000))
+        for i in range(1, 10):
+            p = log_dir / f'cli-{i:03d}.log'
+            p.write_text('Print mode: silent auth failed\n')
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+        with patch.dict(self.a, LOG_DIR=log_dir):
+            self.assertEqual(self.a['account_label'](), 'alice')
+        empty_dir = Path(self.tmp.name) / 'agy-logs-empty'
+        empty_dir.mkdir()
+        with patch.dict(os.environ, STATUSLINE_AGENT_PID='42'), \
+             patch.dict(self.a, LOG_DIR=empty_dir, conversation_for_pid=lambda pid: None,
+                        read_cache=lambda: dict(fetched_at=1_700_000_000, remaining_percent=90,
+                                                resets_at=1_700_003_600, account='bob@example.com'),
+                        start_background_refresh=unittest.mock.Mock()), \
+             patch.object(time, 'time', return_value=1_700_000_050.0), \
+             patch.object(sys, 'argv', ['status', 'agy', '/same', '140', '1']), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.a['print_status']()
+            self.assertIn('bob', output.getvalue())
+
+    def test_agy_probe_cache_suppresses_redundant_refresh_and_ssh_false_alarm(self):
+        fixed_now = 1_700_000_000
+        probe_state = dict(
+            remaining_percent=91,
+            resets_at=fixed_now + 3600,
+            fetched_at=fixed_now - 300,
+            account='alice',
+            source='probe',
+            error='Please sign in',
+        )
+        with patch.object(time, 'time', return_value=float(fixed_now)):
+            rendered = self.a['render'](25, probe_state, 140, 'alice')
+            self.assertIn('91%', rendered)
+            self.assertNotIn('갱신 실패', rendered)
+        with patch.dict(os.environ, STATUSLINE_AGENT_PID='42'), \
+             patch.dict(self.a, conversation_for_pid=lambda pid: None,
+                        read_cache=lambda: dict(probe_state),
+                        account_label=lambda: 'alice',
+                        start_background_refresh=unittest.mock.Mock()) as scope, \
+             patch.object(time, 'time', return_value=float(fixed_now)), \
+             patch.object(sys, 'argv', ['status', 'agy', '/same', '140', '1']), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.a['print_status']()
+            scope['start_background_refresh'].assert_not_called()
+
+    def test_agy_fetch_usage_prefers_usage_subcommand_and_retries_without_ssh(self):
+        payload = {'groups': [{'name': 'Gemini Models', 'buckets': [
+            {'window': 'weekly', 'remaining_fraction': 0.85, 'reset_time': '2030-01-01T00:00:00Z'}]}]}
+        seen_envs = []
+        def fake_run(cmd, env):
+            seen_envs.append((cmd, 'SSH_CONNECTION' in env, 'ANTIGRAVITY_AGENT' in env, 'BROWSER' in env))
+            if 'SSH_CONNECTION' in env:
+                return subprocess.CompletedProcess(cmd, 1, '', 'Error: Please sign in to view account usage.\n')
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), '')
+        with patch.dict(os.environ, {'SSH_CONNECTION': 'remote-host 1 local-host 22', 'ANTIGRAVITY_AGENT': '1'}), \
+             patch.object(self.a['socket'], 'getaddrinfo', return_value=[]), \
+             patch.dict(self.a, agy_binary=lambda: '/fake/agy', _run_usage_command=fake_run):
+            result = self.a['fetch_usage']()
+            state = self.a['extract_state'](result)
+        self.assertEqual(state['remaining_percent'], 85)
+        self.assertEqual(len(seen_envs), 2)
+        self.assertEqual(seen_envs[0], (['/fake/agy', 'usage', '--json'], True, False, True))
+        self.assertEqual(seen_envs[1], (['/fake/agy', 'usage', '--json'], False, False, True))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -30,7 +31,9 @@ from pathlib import Path
 
 
 CACHE_TTL_SECONDS = 180
+PROBE_TTL_SECONDS = 420
 FETCH_TIMEOUT_SECONDS = 25
+ACCOUNT_LOG_SCAN_LIMIT = 50
 TAIL_BYTES = 2 * 1024 * 1024
 CONTEXT_WINDOW = 1_048_576
 # Quota groups the /usage command reports. The CLI defaults to Gemini, so that
@@ -148,8 +151,17 @@ def parse_reset(value) -> int | None:
         return None
 
 
+def _usage_groups(payload: dict) -> list:
+    return (
+        ((payload.get("command") or {}).get("data") or {}).get("groups")
+        or (payload.get("data") or {}).get("groups")
+        or payload.get("groups")
+        or []
+    )
+
+
 def extract_state(payload: dict) -> dict:
-    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    groups = _usage_groups(payload)
     weekly_by_group: list[tuple[str, dict]] = []
     for group in groups:
         for bucket in group.get("buckets") or []:
@@ -181,36 +193,123 @@ def extract_state(payload: dict) -> dict:
         "remaining_percent": round(max(0.0, min(1.0, fraction)) * 100),
         "resets_at": resets_at,
         "fetched_at": int(time.time()),
+        "source": "local",
         "error": None,
     }
 
 
-def fetch_usage() -> dict:
-    # Run outside any project so the probe cannot be recorded as that
-    # directory's last conversation.
-    proc = subprocess.run(
-        [agy_binary(), "-p", "/usage", "--output-format", "json"],
+def _no_browser_env(strip_ssh: bool = False) -> dict[str, str]:
+    shim_dir = cache_dir() / "no-browser"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "open"
+    if not shim.exists():
+        shim.write_text("#!/bin/sh\nexit 0\n")
+        shim.chmod(0o755)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("ANTIGRAVITY_")
+        and (not strip_ssh or k not in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"))
+    }
+    env["PATH"] = f"{shim_dir}:{env.get('PATH') or '/usr/bin:/bin'}"
+    env["BROWSER"] = str(shim)
+    return env
+
+
+def _run_usage_command(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
         timeout=FETCH_TIMEOUT_SECONDS,
         cwd=str(cache_dir()),
         check=False,
+        env=env,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"agy /usage exited {proc.returncode}")
-    return json.loads(proc.stdout)
+
+
+def _usage_payload_from_stdout(stdout: str) -> dict | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def fetch_usage() -> dict:
+    # Skip while offline so agy cannot treat a DNS blip as "logged out".
+    try:
+        socket.getaddrinfo("oauth2.googleapis.com", 443)
+    except OSError as exc:
+        raise RuntimeError(f"oauth endpoint unresolvable: {exc}") from exc
+
+    binary = agy_binary()
+    has_ssh = any(os.environ.get(k) for k in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"))
+    env_variants = [_no_browser_env(strip_ssh=False)]
+    if has_ssh:
+        # tmux attached/started over SSH inherits SSH_* which makes agy skip
+        # macOS Keychain. If file-based token storage is empty, retry once
+        # without SSH_* in case Keychain is unlocked.
+        env_variants.append(_no_browser_env(strip_ssh=True))
+
+    # Prefer `agy usage --json`: exits immediately when signed out instead of
+    # hanging in interactive OAuth. Fall back to `-p /usage` only on older CLIs
+    # that do not know the `usage` subcommand.
+    last_error = "agy usage failed"
+    usage_unsupported = False
+    for env in env_variants:
+        proc = _run_usage_command([binary, "usage", "--json"], env)
+        if proc.returncode == 0:
+            payload = _usage_payload_from_stdout(proc.stdout)
+            if payload is not None and _usage_groups(payload):
+                return payload
+            usage_unsupported = True
+            break
+        stderr = (proc.stderr or "").strip()
+        lower = stderr.lower()
+        if "unknown" in lower or "usage of agy" in lower:
+            usage_unsupported = True
+            break
+        last_error = stderr.splitlines()[0] if stderr else f"agy usage exited {proc.returncode}"
+        if "sign in" not in lower:
+            break
+
+    if not usage_unsupported:
+        raise RuntimeError(last_error)
+
+    for env in env_variants:
+        proc = _run_usage_command([binary, "-p", "/usage", "--output-format", "json"], env)
+        if proc.returncode == 0:
+            payload = _usage_payload_from_stdout(proc.stdout)
+            if payload is not None:
+                return payload
+        stderr = (proc.stderr or "").strip()
+        last_error = stderr.splitlines()[0] if stderr else f"agy /usage exited {proc.returncode}"
+    raise RuntimeError(last_error)
 
 
 def refresh(lock_held: bool = False) -> int:
     if not lock_held and not acquire_lock():
         return 0
     try:
-        state = read_cache()
+        before = read_cache()
+        before_fetched = int(before.get("fetched_at") or 0)
         try:
-            state.update(extract_state(fetch_usage()))
+            fresh_state = extract_state(fetch_usage())
+            label = account_label() or str(before.get("account") or "").split("@", 1)[0]
+            if label:
+                fresh_state["account"] = label
+            state = read_cache()
+            state.update(fresh_state)
         except Exception as exc:
-            # Keep the last good numbers; the renderer marks them stale.
+            # Re-read in case an Aqua-session probe refreshed the cache while we waited.
+            state = read_cache()
+            if int(state.get("fetched_at") or 0) > before_fetched:
+                return 0
+            # Keep the last good numbers; the renderer marks them stale if overdue.
             state.update({"error": str(exc), "error_at": int(time.time())})
         write_cache(state)
         return 0
@@ -271,6 +370,28 @@ def agy_pid_for_pane(pane_pid: int | None) -> int | None:
     return None
 
 
+def _conversation_activity_mtime(cid: str) -> float:
+    best = -1.0
+    for candidate in (
+        BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl",
+        AGY_HOME / "conversations" / f"{cid}.db-wal",
+        AGY_HOME / "conversations" / f"{cid}.db",
+    ):
+        try:
+            best = max(best, candidate.stat().st_mtime)
+        except OSError:
+            continue
+    return best
+
+
+def _pick_newest_conversation(candidates: list[str]) -> str | None:
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return max(candidates, key=_conversation_activity_mtime)
+
+
 def conversation_for_pid(agy_pid: int | None) -> str | None:
     """The conversation this pane's agy has open.
 
@@ -294,22 +415,21 @@ def conversation_for_pid(agy_pid: int | None) -> str | None:
         ).stdout
     except Exception:
         return None
-    conversation = None
-    brain_fallback = None
+    db_candidates: list[str] = []
+    brain_candidates: list[str] = []
     for line in listing.splitlines():
         if not line.startswith("n"):
             continue
         name = line[1:]
         if "/conversations/" in name:
             match = UUID_RE.search(name)
-            if match:
-                conversation = match.group(0)
-                break
-        elif brain_fallback is None and "/brain/" in name:
+            if match and match.group(0) not in db_candidates:
+                db_candidates.append(match.group(0))
+        elif "/brain/" in name:
             match = UUID_RE.search(name)
-            if match:
-                brain_fallback = match.group(0)
-    conversation = conversation or brain_fallback
+            if match and match.group(0) not in brain_candidates:
+                brain_candidates.append(match.group(0))
+    conversation = _pick_newest_conversation(db_candidates) or _pick_newest_conversation(brain_candidates)
     write_json(cache, {"started": started, "checked_at": time.time(), "conversation": conversation})
     return conversation
 
@@ -380,12 +500,12 @@ ACCOUNT_RE = re.compile(r"authenticated successfully as (\S+@\S+)|email=([^\s,]+
 
 
 def account_label() -> str:
-    """Local part of the signed-in account, read from the newest CLI logs."""
+    """Local part of the signed-in account, read from recent CLI logs."""
     try:
         logs = sorted(LOG_DIR.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return ""
-    for log in logs[:5]:
+    for log in logs[:ACCOUNT_LOG_SCAN_LIMIT]:
         try:
             text = b"\n".join(tail_lines(log, 128 * 1024)).decode(errors="ignore")
         except OSError:
@@ -470,14 +590,20 @@ def render(context_used: int | None, state: dict, columns: int, account: str) ->
         + (tmux_style("fg=#7aa89f", f" {account}") if account else "")
     )
     now = time.time()
+    fetched_at = int(state.get("fetched_at") or 0)
     fresh = (
         "remaining_percent" in state
-        and now - state.get("fetched_at", 0) <= CACHE_TTL_SECONDS * 10
+        and now - fetched_at <= CACHE_TTL_SECONDS * 10
     )
     resets_at = int(state.get("resets_at") or 0)
     remaining = int(state["remaining_percent"]) if "remaining_percent" in state else None
     if fresh and remaining is not None and (resets_at > now or (resets_at == 0 and remaining == 100)):
-        stale = tmux_style("fg=#e6c384", " 갱신 실패") if state.get("error") else ""
+        probe_fresh = state.get("source") == "probe" and now - fetched_at <= PROBE_TTL_SECONDS
+        stale = (
+            tmux_style("fg=#e6c384", " 갱신 실패")
+            if state.get("error") and not probe_fresh
+            else ""
+        )
         reset_label = (
             tmux_style("fg=#c8c093", "🗓️ " + countdown_text(resets_at - int(now)))
             if resets_at > now
@@ -525,12 +651,15 @@ def print_status() -> int:
     context_used = context_used_percent(transcript_path(conversation))
 
     state = read_cache()
-    if int(time.time()) - int(state.get("fetched_at") or 0) > CACHE_TTL_SECONDS:
+    now = int(time.time())
+    ttl = PROBE_TTL_SECONDS if state.get("source") == "probe" else CACHE_TTL_SECONDS
+    if now - int(state.get("fetched_at") or 0) > ttl:
         # A failing probe must not be retried on every tick.
-        if int(time.time()) - int(state.get("error_at") or 0) > CACHE_TTL_SECONDS:
+        if now - int(state.get("error_at") or 0) > CACHE_TTL_SECONDS:
             start_background_refresh()
 
-    print(render(context_used, state, columns, account_label()))
+    label = account_label() or str(state.get("account") or "").split("@", 1)[0]
+    print(render(context_used, state, columns, label))
     return 0
 
 
